@@ -1,0 +1,12 @@
+[package]
+name = "pocketbrain"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.52.3", features = ["full"] }
+kazam-client = "0.2.0"
+kazam-protocol = "0.2.0"
+rustls = { version = "0.23.40", features = ["ring"] }
+dotenv = "0.15.0"
+anyhow = "1.0.102"
