@@ -2,11 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 #[derive(Debug)]
-pub enum BattleRequest {
-    TeamPreview {
-        rqid: u32,
-        max_size: usize,
-    },
+pub enum BattleAction {
     Wait,
     Turn {
         rqid: u32,
@@ -19,32 +15,22 @@ pub enum BattleRequest {
     },
 }
 
-pub fn parse_request(data: &str) -> Result<BattleRequest> {
+pub fn parse_request(data: &str) -> Result<BattleAction> {
     let v: Value = serde_json::from_str(data).context("failed to parse |request| json")?;
-    if v.get("wait").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(BattleRequest::Wait);
-    }
-
     let rqid = v["rqid"].as_u64().context("request missing rqid")? as u32;
-    if v.get("teamPreview")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let max_size = v
-            .get("maxChosenTeamSize")
-            .and_then(Value::as_u64)
-            .unwrap_or(6) as usize;
-        return Ok(BattleRequest::TeamPreview { rqid, max_size });
+
+    if v.get("wait").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(BattleAction::Wait);
     }
 
     let switches = parse_switches(&v);
     if v.get("forceSwitch").and_then(Value::as_array).is_some() {
-        return Ok(BattleRequest::ForceSwitch { rqid, switches });
+        return Ok(BattleAction::ForceSwitch { rqid, switches });
     }
 
     let (moves, trapped) = parse_moves(&v);
     let switches = if trapped { Vec::new() } else { switches };
-    Ok(BattleRequest::Turn {
+    Ok(BattleAction::Turn {
         rqid,
         moves,
         switches,
@@ -57,7 +43,7 @@ fn parse_moves(v: &Value) -> (Vec<(String, bool)>, bool) {
     if let Some(active) = v
         .get("active")
         .and_then(Value::as_array)
-        .and_then(|a| a.get(0))
+        .and_then(|a| a.first())
     {
         trapped = active
             .get("trapped")

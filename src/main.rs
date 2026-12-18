@@ -1,22 +1,11 @@
 mod parser;
-mod network;
+mod state;
 
-use std::string::ToString;
-use std::sync::LazyLock;
+use state::Player;
 
-static USERNAME: LazyLock<String> = LazyLock::new(|| match std::env::var("SHOWDOWN_USERNAME") {
-    Ok(username) => username.trim().to_string(),
-    Err(e) => {
-        eprintln!("[ERROR] USERNAME environment variable not set: {:?}", e);
-        std::process::exit(1);
-    }
-});
-static PASSWORD: LazyLock<String> = LazyLock::new(|| match std::env::var("SHOWDOWN_PASSWORD") {
-    Ok(password) => password.trim().to_string(),
-    Err(e) => {
-        eprintln!("[ERROR] PASSWORD environment variable not set: {:?}", e);
-        std::process::exit(1);
-    }
-});
-
-fn main() {}
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut player = Player::connect("bot".to_string(), 10).await?;
+    player.run().await?;
+    Ok(())
+}

@@ -7,73 +7,74 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::parser::{Action, BattleRequest, parse_request, pick_random_action};
+use crate::parser::{Action, BattleAction, parse_request, pick_random_action};
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<Ws, Message>;
 type WsSource = SplitStream<Ws>;
 
 pub struct Player {
-    pub username: String,
-    write: WsSink,
+    username: String,
+    max_sessions: u32,
+    current_session: u32,
     read: WsSource,
+    write: WsSink,
 }
 const SERVER: &str = "ws://127.0.0.1:8000/showdown/websocket";
 
 impl Player {
-    pub async fn connect(username: &str) -> Result<Self> {
+    pub async fn connect(username: String, max_sessions: u32) -> Result<Self> {
         let (ws, _) = connect_async(SERVER).await?;
         let (write, read) = ws.split();
 
+        println!("[{}] connecting to {SERVER}...", username);
         let mut player = Player {
-            username: username.to_string(),
-            write,
+            username,
+            max_sessions,
+            current_session: 0,
             read,
+            write,
         };
-        player.send_raw(&format!("|/trn {username}")).await?;
+        player
+            .send_raw(&format!("|/trn {}", player.username))
+            .await?;
+        println!("[{}] connected", player.username);
         Ok(player)
     }
 
-    pub async fn challenge(&mut self, target: &str, format: &str) -> Result<()> {
+    #[allow(unused)]
+    pub async fn send_challenge(&mut self, target: &str, format: &str) -> Result<()> {
         self.send_raw(&format!("|/challenge {target}, {format}"))
             .await
     }
 
-    pub async fn accept(&mut self, challenger: &str) -> Result<()> {
+    pub async fn accept_challenge(&mut self, challenger: &str) -> Result<()> {
         self.send_raw(&format!("|/accept {challenger}")).await
     }
 
-    pub async fn choose(&mut self, room: &str, choice: &str, rqid: u32) -> Result<()> {
+    pub async fn decline_challenge(&mut self, challenger: &str) -> Result<()> {
+        self.send_raw(&format!("|/reject {challenger}")).await
+    }
+
+    async fn choose(&mut self, room: &str, choice: &str, rqid: u32) -> Result<()> {
         self.send_raw(&format!("{room}|/choose {choice}|{rqid}"))
             .await
     }
 
-    pub async fn next_message(&mut self) -> Result<String> {
+    async fn next_message(&mut self) -> Result<String> {
         loop {
             match self.read.next().await {
                 Some(Ok(Message::Text(t))) => return Ok(t.to_string()),
-                Some(Ok(Message::Close(_))) => bail!("connection closed by server"),
+                Some(Ok(Message::Close(_))) | None => bail!("connection closed by server"),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => return Err(e.into()),
-                None => bail!("something went wrong with the websocket stream"),
             }
         }
     }
 
-    pub async fn run(&mut self, target: Option<&str>) -> Result<()> {
-        let mut current_room: Option<String> = None;
-
-        if let Some(t) = target {
-            self.challenge(t, "gen6ourandombattle").await?;
-            println!("[{}] challenged {}", self.username, t);
-        } else {
-            println!("[{}] waiting for challenge...", self.username);
-        }
-
+    pub async fn run(&mut self) -> Result<()> {
+        let mut current_room = None;
         loop {
             let msg = self.next_message().await?;
-
-            // Showdown packs battle messages as ">room-id\n|type|data" lines.
-            // Lobby messages arrive as "|type|data" with no room prefix.
             let (room, body) = match msg.strip_prefix('>') {
                 Some(rest) => rest.split_once('\n').unwrap_or((rest, "")),
                 None => ("", msg.as_str()),
@@ -85,40 +86,45 @@ impl Player {
 
                 match rtype {
                     "updateuser" => {
-                        let name = data.split('|').next().unwrap_or("?");
-                        println!("[{}] logged in as {}", self.username, name.trim());
+                        println!("[{}] logged in", self.username);
                     }
                     "challstr" => {}
                     "challfrom" => {
-                        if target.is_none() {
-                            self.accept(data).await?;
-                            println!("[{}] accepted challenge from {}", self.username, data);
+                        if self.current_session < self.max_sessions {
+                            self.current_session += 1;
+                            println!("[{}] accepting challenge from {data}", self.username);
+                            self.accept_challenge(data).await?;
+                        } else {
+                            println!("[{}] declining challenge from {data}", self.username);
+                            self.decline_challenge(data).await?;
                         }
                     }
                     "joined" => {
                         if data.starts_with("battle-") {
+                            println!("[{}] joined battle room {data}", self.username);
                             current_room = Some(data.to_string());
-                            println!("[{}] joined battle {}", self.username, data);
                         }
                     }
                     "request" => {
-                        if let Some(r) = &current_room {
-                            if r == room {
-                                if let Err(e) = self.handle_request(room, data).await {
-                                    eprintln!("[{}] request error: {e:?}", self.username);
-                                }
-                            }
+                        if current_room.is_none() && room.starts_with("battle-") {
+                            current_room = Some(room.to_string());
+                        }
+                        if let Some(r) = &current_room
+                            && r == room
+                            && let Err(e) = self.handle_request(room, data).await
+                        {
+                            eprintln!("[{}] battle request error: {e:?}", self.username);
                         }
                     }
-                    "win" | "tie" => {
-                        if let Some(r) = &current_room {
-                            if r == room {
-                                println!(
-                                    "[{}] battle {} ended: {} {}",
-                                    self.username, room, rtype, data
-                                );
-                                current_room = None;
-                            }
+                    "error" => {
+                        eprintln!("[{}] server error: {}", self.username, data);
+                    }
+                    "win" | "tie" | "lose" => {
+                        if let Some(r) = &current_room
+                            && r == room
+                        {
+                            self.current_session -= 1;
+                            return Ok(());
                         }
                     }
                     _ => {}
@@ -129,19 +135,14 @@ impl Player {
 
     async fn handle_request(&mut self, room: &str, data: &str) -> Result<()> {
         match parse_request(data)? {
-            BattleRequest::Wait => {}
-            BattleRequest::TeamPreview { rqid, max_size } => {
-                let team: String = (1..=max_size).map(|i| i.to_string()).collect();
-                self.choose(room, &format!("team {team}"), rqid).await?;
-                println!("[{room}] team preview: {team}");
-            }
-            BattleRequest::ForceSwitch { rqid, switches } => {
+            BattleAction::Wait => {}
+            BattleAction::ForceSwitch { rqid, switches } => {
                 if let Some(&slot) = switches.first() {
                     self.choose(room, &format!("switch {slot}"), rqid).await?;
                     println!("[{room}] forced switch {slot}");
                 }
             }
-            BattleRequest::Turn {
+            BattleAction::Turn {
                 rqid,
                 moves,
                 switches,
