@@ -7,7 +7,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::parser::{Action, BattleAction, parse_request, pick_random_action};
+use crate::parser::{Action, BattleAction, parse_action, pick_random_action};
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<Ws, Message>;
 type WsSource = SplitStream<Ws>;
@@ -20,6 +20,13 @@ pub struct Player {
     write: WsSink,
 }
 const SERVER: &str = "ws://127.0.0.1:8000/showdown/websocket";
+
+fn is_singles_format(format: &str) -> bool {
+    let f = format.to_lowercase();
+    !["double", "triple", "multi", "freeforall", "royal", "vgc"]
+        .iter()
+        .any(|x| f.contains(x))
+}
 
 impl Player {
     pub async fn connect(username: String, max_sessions: u32) -> Result<Self> {
@@ -89,14 +96,40 @@ impl Player {
                         println!("[{}] logged in", self.username);
                     }
                     "challstr" => {}
-                    "challfrom" => {
-                        if self.current_session < self.max_sessions {
-                            self.current_session += 1;
-                            println!("[{}] accepting challenge from {data}", self.username);
-                            self.accept_challenge(data).await?;
-                        } else {
-                            println!("[{}] declining challenge from {data}", self.username);
-                            self.decline_challenge(data).await?;
+                    "pm" => {
+                        let parts: Vec<&str> = data.split('|').collect();
+                        if parts.len() >= 3
+                            && parts[1] == self.username
+                            && parts[2].starts_with("/challenge")
+                        {
+                            let challenger = parts[0];
+                            let format = parts[2]
+                                .strip_prefix("/challenge")
+                                .unwrap_or("")
+                                .split('|')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if format.is_empty() {
+                                continue;
+                            }
+                            if self.current_session < self.max_sessions
+                                && is_singles_format(&format)
+                            {
+                                self.current_session += 1;
+                                println!(
+                                    "[{}] accepting challenge from {challenger} ({format})",
+                                    self.username
+                                );
+                                self.accept_challenge(challenger).await?;
+                            } else {
+                                println!(
+                                    "[{}] declining challenge from {challenger} ({format})",
+                                    self.username
+                                );
+                                self.decline_challenge(challenger).await?;
+                            }
                         }
                     }
                     "joined" => {
@@ -123,8 +156,12 @@ impl Player {
                         if let Some(r) = &current_room
                             && r == room
                         {
-                            self.current_session -= 1;
-                            return Ok(());
+                            self.current_session = self.current_session.saturating_sub(1);
+                            current_room = None;
+                            println!(
+                                "[{}] battle {room} ended: {} {}",
+                                self.username, rtype, data
+                            );
                         }
                     }
                     _ => {}
@@ -134,18 +171,21 @@ impl Player {
     }
 
     async fn handle_request(&mut self, room: &str, data: &str) -> Result<()> {
-        match parse_request(data)? {
+        match parse_action(data)? {
             BattleAction::Wait => {}
             BattleAction::ForceSwitch { rqid, switches } => {
                 if let Some(&slot) = switches.first() {
                     self.choose(room, &format!("switch {slot}"), rqid).await?;
                     println!("[{room}] forced switch {slot}");
+                } else {
+                    eprintln!("[{room}] no legal switch available for forced switch");
                 }
             }
             BattleAction::Turn {
                 rqid,
                 moves,
                 switches,
+                trapped,
             } => {
                 if let Some(action) = pick_random_action(&moves, &switches) {
                     match action {
@@ -158,6 +198,12 @@ impl Player {
                             println!("[{room}] chose switch {slot}");
                         }
                     }
+                } else {
+                    eprintln!(
+                        "[{room}] no legal action available (trapped: {trapped}, moves: {}, switches: {:?})",
+                        moves.len(),
+                        switches
+                    );
                 }
             }
         }

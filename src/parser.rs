@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -8,6 +8,7 @@ pub enum BattleAction {
         rqid: u32,
         moves: Vec<(String, bool)>,
         switches: Vec<u32>,
+        trapped: bool,
     },
     ForceSwitch {
         rqid: u32,
@@ -15,75 +16,114 @@ pub enum BattleAction {
     },
 }
 
-pub fn parse_request(data: &str) -> Result<BattleAction> {
-    let v: Value = serde_json::from_str(data).context("failed to parse |request| json")?;
-    let rqid = v["rqid"].as_u64().context("request missing rqid")? as u32;
+fn field<'v>(v: &'v Value, key: &str, ctx: &str) -> Result<&'v Value> {
+    v.get(key)
+        .with_context(|| format!("{ctx}: missing '{key}'"))
+}
 
-    if v.get("wait").and_then(Value::as_bool).unwrap_or(false) {
+fn bool_field(v: &Value, key: &str, ctx: &str) -> Result<bool> {
+    field(v, key, ctx)?
+        .as_bool()
+        .with_context(|| format!("{ctx}.{key}: not a bool"))
+}
+
+fn opt_bool(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn str_field<'v>(v: &'v Value, key: &str, ctx: &str) -> Result<&'v str> {
+    field(v, key, ctx)?
+        .as_str()
+        .with_context(|| format!("{ctx}.{key}: not a string"))
+}
+
+fn arr_field<'v>(v: &'v Value, key: &str, ctx: &str) -> Result<&'v Vec<Value>> {
+    field(v, key, ctx)?
+        .as_array()
+        .with_context(|| format!("{ctx}.{key}: not an array"))
+}
+
+fn is_fainted(condition: &str) -> Result<bool> {
+    let hp_text = condition
+        .split_whitespace()
+        .next()
+        .and_then(|part| part.split('/').next())
+        .with_context(|| format!("pokemon.condition: malformed '{condition}'"))?;
+    let hp: u64 = hp_text
+        .parse()
+        .with_context(|| format!("pokemon.condition: malformed hp in '{condition}'"))?;
+    Ok(hp == 0)
+}
+
+fn parse_legal_switches(root: &Value) -> Result<Vec<u32>> {
+    let side = field(root, "side", "request")?;
+    let pokemon = arr_field(side, "pokemon", "side")?;
+    let mut switches = Vec::new();
+    for (i, mon) in pokemon.iter().enumerate() {
+        let active = bool_field(mon, "active", "side.pokemon[]")?;
+        let fainted = is_fainted(str_field(mon, "condition", "side.pokemon[]")?)?;
+        if !active && !fainted {
+            switches.push(i as u32 + 1);
+        }
+    }
+    Ok(switches)
+}
+
+pub fn parse_action(data: &str) -> Result<BattleAction> {
+    if data.trim() == "null" {
         return Ok(BattleAction::Wait);
     }
 
-    let switches = parse_switches(&v);
-    if v.get("forceSwitch").and_then(Value::as_array).is_some() {
-        return Ok(BattleAction::ForceSwitch { rqid, switches });
+    let v: Value = serde_json::from_str(data).context("failed to parse |request| json")?;
+
+    if opt_bool(&v, "wait") {
+        return Ok(BattleAction::Wait);
     }
 
-    let (moves, trapped) = parse_moves(&v);
-    let switches = if trapped { Vec::new() } else { switches };
+    let rqid = field(&v, "rqid", "request")?
+        .as_u64()
+        .context("request.rqid: not a number")? as u32;
+
+    if let Some(force_switch) = v.get("forceSwitch").and_then(Value::as_array) {
+        ensure!(
+            force_switch.len() == 1,
+            "singles only bot: got {} forceSwitch slots",
+            force_switch.len()
+        );
+        return Ok(BattleAction::ForceSwitch {
+            rqid,
+            switches: parse_legal_switches(&v)?,
+        });
+    }
+
+    let active_arr = arr_field(&v, "active", "request")?;
+    ensure!(
+        active_arr.len() == 1,
+        "singles only bot: got {} active slots",
+        active_arr.len()
+    );
+    let active = &active_arr[0];
+
+    let trapped = opt_bool(active, "trapped") || opt_bool(active, "partiallytrapped");
+    let mut moves = Vec::new();
+    for m in arr_field(active, "moves", "active[0]")? {
+        let name = str_field(m, "move", "active[0].moves[]")?.to_string();
+        let disabled = opt_bool(m, "disabled");
+        moves.push((name, !disabled));
+    }
+
+    let switches = if trapped {
+        Vec::new()
+    } else {
+        parse_legal_switches(&v)?
+    };
+
     Ok(BattleAction::Turn {
         rqid,
         moves,
         switches,
+        trapped,
     })
-}
-
-fn parse_moves(v: &Value) -> (Vec<(String, bool)>, bool) {
-    let mut moves = Vec::new();
-    let mut trapped = false;
-    if let Some(active) = v
-        .get("active")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        trapped = active
-            .get("trapped")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if let Some(arr) = active.get("moves").and_then(Value::as_array) {
-            for m in arr {
-                let name = m
-                    .get("move")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string();
-                let disabled = m.get("disabled").and_then(Value::as_bool).unwrap_or(false);
-                moves.push((name, !disabled));
-            }
-        }
-    }
-    (moves, trapped)
-}
-
-fn parse_switches(v: &Value) -> Vec<u32> {
-    let mut switches = Vec::new();
-    if let Some(arr) = v
-        .get("side")
-        .and_then(|s| s.get("pokemon"))
-        .and_then(Value::as_array)
-    {
-        for (i, p) in arr.iter().enumerate() {
-            let active = p.get("active").and_then(Value::as_bool).unwrap_or(false);
-            let fainted = p
-                .get("condition")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .ends_with("fnt");
-            if !active && !fainted {
-                switches.push(i as u32 + 1);
-            }
-        }
-    }
-    switches
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
