@@ -1,21 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-#[derive(Debug)]
-pub enum BattleAction {
-    Wait,
-    Turn {
-        rqid: u32,
-        moves: Vec<(String, bool)>,
-        switches: Vec<u32>,
-        trapped: bool,
-    },
-    ForceSwitch {
-        rqid: u32,
-        switches: Vec<u32>,
-    },
-}
-
 fn field<'v>(v: &'v Value, key: &str, ctx: &str) -> Result<&'v Value> {
     v.get(key)
         .with_context(|| format!("{ctx}: missing '{key}'"))
@@ -27,7 +12,7 @@ fn bool_field(v: &Value, key: &str, ctx: &str) -> Result<bool> {
         .with_context(|| format!("{ctx}.{key}: not a bool"))
 }
 
-fn opt_bool(v: &Value, key: &str) -> bool {
+fn optional_bool(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -41,6 +26,14 @@ fn arr_field<'v>(v: &'v Value, key: &str, ctx: &str) -> Result<&'v Vec<Value>> {
     field(v, key, ctx)?
         .as_array()
         .with_context(|| format!("{ctx}.{key}: not an array"))
+}
+
+fn is_disabled(m: &Value) -> bool {
+    match m.get("disabled") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        _ => false,
+    }
 }
 
 fn is_fainted(condition: &str) -> Result<bool> {
@@ -69,20 +62,36 @@ fn parse_legal_switches(root: &Value) -> Result<Vec<u32>> {
     Ok(switches)
 }
 
-pub fn parse_action(data: &str) -> Result<BattleAction> {
-    if data.trim() == "null" {
-        return Ok(BattleAction::Wait);
+#[derive(Debug)]
+pub enum BattleRequest {
+    Wait,
+    Turn {
+        rqid: u32,
+        moves: Vec<(String, bool)>,
+        switches: Vec<u32>,
+        trapped: bool,
+    },
+    ForceSwitch {
+        rqid: u32,
+        switches: Vec<u32>,
+    },
+}
+
+pub fn parse_request(data: &str) -> Result<BattleRequest> {
+    let data = data.trim();
+    if data.is_empty() || data == "null" {
+        return Ok(BattleRequest::Wait);
     }
 
     let v: Value = serde_json::from_str(data).context("failed to parse |request| json")?;
-
-    if opt_bool(&v, "wait") {
-        return Ok(BattleAction::Wait);
+    if optional_bool(&v, "wait") {
+        return Ok(BattleRequest::Wait);
     }
 
     let rqid = field(&v, "rqid", "request")?
         .as_u64()
-        .context("request.rqid: not a number")? as u32;
+        .and_then(|n| u32::try_from(n).ok())
+        .context("request.rqid: not a valid u32")?;
 
     if let Some(force_switch) = v.get("forceSwitch").and_then(Value::as_array) {
         ensure!(
@@ -90,10 +99,14 @@ pub fn parse_action(data: &str) -> Result<BattleAction> {
             "singles only bot: got {} forceSwitch slots",
             force_switch.len()
         );
-        return Ok(BattleAction::ForceSwitch {
-            rqid,
-            switches: parse_legal_switches(&v)?,
-        });
+        return if force_switch[0].as_bool().unwrap_or(false) {
+            Ok(BattleRequest::ForceSwitch {
+                rqid,
+                switches: parse_legal_switches(&v)?,
+            })
+        } else {
+            Ok(BattleRequest::Wait)
+        };
     }
 
     let active_arr = arr_field(&v, "active", "request")?;
@@ -103,13 +116,15 @@ pub fn parse_action(data: &str) -> Result<BattleAction> {
         active_arr.len()
     );
     let active = &active_arr[0];
+    if !active.is_object() {
+        return Ok(BattleRequest::Wait);
+    }
 
-    let trapped = opt_bool(active, "trapped") || opt_bool(active, "partiallytrapped");
+    let trapped = optional_bool(active, "trapped");
     let mut moves = Vec::new();
     for m in arr_field(active, "moves", "active[0]")? {
         let name = str_field(m, "move", "active[0].moves[]")?.to_string();
-        let disabled = opt_bool(m, "disabled");
-        moves.push((name, !disabled));
+        moves.push((name, !is_disabled(m)));
     }
 
     let switches = if trapped {
@@ -118,7 +133,7 @@ pub fn parse_action(data: &str) -> Result<BattleAction> {
         parse_legal_switches(&v)?
     };
 
-    Ok(BattleAction::Turn {
+    Ok(BattleRequest::Turn {
         rqid,
         moves,
         switches,
