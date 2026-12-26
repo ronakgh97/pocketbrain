@@ -1,1 +1,1 @@
-Pokémon showdown battle bot for `gen5random` format.
+Pokémon showdown battle bot for `gen5random` format only.
