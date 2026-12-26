@@ -32,7 +32,7 @@ pub enum BattleAction {
 pub struct PokemonState {
     pub name: String,
     pub hp_pct: u32,
-    pub types: String, // single or double type, e.g. "Water" or "Water/Ground"
+    // pub types: String, // single or double type, e.g. "Water" or "Water/Ground"
     pub item: Option<String>, // e.g. "Leftovers", "Choice Scarf" or None for not revealed or no item
     pub ability: Option<String>, // e.g. "Levitate", "Intimidate" or None for not revealed
     pub moves: Vec<String>, // e.g. "Thunderbolt", "Earthquake", "Ice Beam", "Protect", (4 at most, or less if not revealed)
