@@ -3,8 +3,8 @@ pub struct BattleStateQuery {
     pub current_turn: u32,        // just for label, or idk where to put it
     pub team1: Vec<PokemonState>, // may not be full team, only revealed mons
     pub team2: Vec<PokemonState>,
-    pub weather: Option<String>, // sunny day, rain, sandstorm, hail
-    pub hazards1: Vec<String>,   // spikes, stealth rock, toxic spikes, sticky web
+    pub weather: Option<String>, // sunny day, rain, sandstorm, hail, etc
+    pub hazards1: Vec<String>,   // spikes, stealth rock, toxic spikes, sticky web, etc
     pub hazards2: Vec<String>,
 }
 
