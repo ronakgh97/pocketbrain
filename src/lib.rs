@@ -1,2 +1,3 @@
-pub mod replay;
+mod pipeline;
+mod replay;
 pub mod state;

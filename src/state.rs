@@ -1,5 +1,7 @@
+use bitcode::{Decode, Encode};
+
 // queryable state from live battle
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Decode, Encode)]
 pub struct BattleStateQuery {
     pub current_turn: u32,        // just for label, or idk where to put it
     pub team1: Vec<PokemonState>, // may not be full team, only revealed mons
@@ -10,7 +12,7 @@ pub struct BattleStateQuery {
 }
 
 // embeddable record state for vector index
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Decode, Encode)]
 pub struct BattleStateRecord {
     pub remaining_turns: u32,    // to determine better states
     pub state: BattleStateQuery, // from live battle
@@ -22,13 +24,13 @@ pub struct BattleStateRecord {
     pub p2_battle_outcome: i8,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Decode, Encode)]
 pub enum BattleAction {
     Move(String),   // e.g. "used Thunderbolt"
     Switch(String), // e.g. "to Garchomp"
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Decode, Encode)]
 pub struct PokemonState {
     pub name: String,
     pub hp_pct: u32,
