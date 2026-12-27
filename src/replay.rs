@@ -73,6 +73,10 @@ impl BattleReplayParser {
             "faint" => self.on_faint(&parts)?,
             "win" | "tie" => self.on_end(event, &parts)?,
             "-immune" => self.on_immune(&parts)?,
+            // protocol/meta and cosmetic events that don't affect tracked battle state
+            "j" | "l" | "t:" | "gametype" | "gen" | "tier" | "rule" | "teamsize" | "start"
+            | "upkeep" | "cant" | "-activate" | "-crit" | "-supereffective" | "-resisted"
+            | "-singleturn" | "-miss" | "-start" | "-end" => {}
             _ => {
                 return Err(anyhow::anyhow!("unhandled battle event: {event}"));
             }
@@ -95,16 +99,17 @@ impl BattleReplayParser {
 
     fn on_player(&mut self, parts: &[&str]) -> Result<()> {
         let side = parse_side(parts.get(1).copied().context("missing player slot")?)?;
-        let name = parts
+        let Some(name) = parts
             .get(2)
-            .copied()
-            .and_then(|s| s.strip_prefix("☆"))
-            .context("missing player name")?;
+            .map(|s| s.trim_start_matches('☆'))
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
         let rating = parts
             .get(4)
-            .copied()
             .and_then(|s| s.parse::<u32>().ok())
-            .context("missing or invalid player rating")?;
+            .unwrap_or(0); // means unrated
         match side {
             0 => {
                 self.p1_name = name.to_string();
@@ -201,16 +206,14 @@ impl BattleReplayParser {
         }
 
         // record as this turn's action if it's a real player choice and nothing recorded yet
-        if !is_forced {
-            if let Some(rec) = self.pending.as_mut() {
-                let slot = if side == 0 {
-                    &mut rec.p1_next_action
-                } else {
-                    &mut rec.p2_next_action
-                };
-                if slot.is_none() {
-                    *slot = Some(BattleAction::Switch(name.to_string()));
-                }
+        if !is_forced && let Some(rec) = self.pending.as_mut() {
+            let slot = if side == 0 {
+                &mut rec.p1_next_action
+            } else {
+                &mut rec.p2_next_action
+            };
+            if slot.is_none() {
+                *slot = Some(BattleAction::Switch(name.to_string()));
             }
         }
         Ok(())
@@ -559,6 +562,12 @@ impl BattleReplayParser {
     }
 }
 
+impl Default for BattleReplayParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // helpers
 
 fn parse_side(ident: &str) -> Result<usize> {
@@ -618,26 +627,41 @@ fn extract_status(s: &str) -> Option<String> {
 
 fn normalize_status(code: &str) -> String {
     match code {
-        "par" => "Paralyzed".into(),
-        "brn" => "Burned".into(),
-        "frz" => "Frozen".into(),
-        "slp" => "Asleep".into(),
-        "psn" => "Poisoned".into(),
-        "tox" => "Badly Poisoned".into(),
-        other => other.into(),
+        "par" => "Paralyzed".to_string(),
+        "brn" => "Burned".to_string(),
+        "frz" => "Frozen".to_string(),
+        "slp" => "Asleep".to_string(),
+        "psn" => "Poisoned".to_string(),
+        "tox" => "Badly Poisoned".to_string(),
+        other => other.to_string(),
         // TODO; handle non-volatile status effects like confusion, taunt, etc.
     }
 }
 
 fn normalize_boosts(code: &str) -> String {
     match code {
-        "atk" => "Attack".into(),
-        "def" => "Defense".into(),
-        "spa" => "Special Attack".into(),
-        "spd" => "Special Defense".into(),
-        "spe" => "Speed".into(),
-        "accuracy" => "Accuracy".into(),
-        "evasion" => "Evasion".into(),
-        other => other.into(),
+        "atk" => "Attack".to_string(),
+        "def" => "Defense".to_string(),
+        "spa" => "Special Attack".to_string(),
+        "spd" => "Special Defense".to_string(),
+        "spe" => "Speed".to_string(),
+        "accuracy" => "Accuracy".to_string(),
+        "evasion" => "Evasion".to_string(),
+        other => other.to_string(),
     }
+}
+
+#[test]
+fn parse_test() -> Result<()> {
+    let mut parser = BattleReplayParser::new();
+    let log = include_str!("../dataset/gen5randombattle-2386265811.txt");
+
+    for line in log.lines() {
+        assert!(
+            parser.parse_line(line).is_ok(),
+            "failed to parse line: {line}, \nYOU ARE FUCKED!!!"
+        );
+    }
+
+    Ok(())
 }
