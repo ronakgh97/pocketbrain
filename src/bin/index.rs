@@ -9,6 +9,7 @@ use pocketbrain::state::BattleStateRecord;
 use rayon::iter::ParallelIterator;
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator};
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -52,7 +53,11 @@ async fn main() -> Result<()> {
     const FILE_CHUNK_SIZE: usize = 8192; // record size per arrow file
     const EMBED_CHUNK_SIZE: usize = 512; // record size per embedding and writing
 
-    let client = EmbeddingClient::new();
+    let client = EmbeddingClient::new(
+        "unsloth/embeddinggemma-2-GGUF".to_string(),
+        "http://127.0.0.1:8888/v1/embeddings".to_string(),
+        None,
+    );
 
     let f32_field = Arc::new(Field::new("float32", DataType::Float32, false));
     let schema = Arc::new(Schema::new(vec![
@@ -67,6 +72,10 @@ async fn main() -> Result<()> {
     let mut codec = bitcode::Buffer::new();
     let mut texts = Vec::with_capacity(EMBED_CHUNK_SIZE);
 
+    let mut done = 0usize;
+    let total = total_record.len();
+
+    // iter over all records, chunk them into arrow files
     for (i, record_chunk) in total_record.chunks(FILE_CHUNK_SIZE).enumerate() {
         let out_path = output_dir.join(format!("chunk-{i:06}.arrow"));
         if tokio::fs::try_exists(&out_path).await? {
@@ -77,16 +86,15 @@ async fn main() -> Result<()> {
         let file = File::create(&tmp_path)?;
         let mut writer = FileWriter::try_new_buffered(file, &schema)?;
 
+        // iter over the chunk, embed them in batches, and write to arrow
         for batch in record_chunk.chunks(EMBED_CHUNK_SIZE) {
             for record in batch {
                 texts.push(record.state.to_string()); // embed the state, store the record in arrow
             }
 
-            let mut flat = vec![0.0f32; batch.len() * VECTOR_DIM];
-            {
-                let mut vectors: Vec<&mut [f32]> = flat.chunks_exact_mut(VECTOR_DIM).collect();
-                client.request(&texts, &mut vectors).await?;
-            }
+            let mut flat_vector = vec![0.0f32; EMBED_CHUNK_SIZE * VECTOR_DIM];
+            let output = &mut flat_vector[..batch.len() * VECTOR_DIM];
+            client.request(&texts, output).await?;
 
             let mut builder = BinaryBuilder::with_capacity(batch.len(), batch.len() * 256);
             for record in batch {
@@ -96,7 +104,7 @@ async fn main() -> Result<()> {
             let embeddings = FixedSizeListArray::new(
                 f32_field.clone(),
                 VECTOR_DIM as i32,
-                Arc::new(Float32Array::from(flat)),
+                Arc::new(Float32Array::from(output.to_vec())),
                 None,
             );
 
@@ -109,6 +117,11 @@ async fn main() -> Result<()> {
             )?;
 
             writer.write(&arrow_batch)?;
+            texts.clear();
+
+            done += batch.len();
+            print!("\rprocessing {done}/{total} records");
+            std::io::stdout().flush()?;
         }
 
         writer.finish()?;

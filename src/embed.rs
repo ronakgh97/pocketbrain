@@ -2,47 +2,78 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::Value;
 
-pub struct EmbeddingClient(Client);
+pub struct EmbeddingClient {
+    model: String,
+    url: String,
+    api_key: Option<String>,
+    client: Client,
+}
 pub const VECTOR_DIM: usize = 768;
 impl EmbeddingClient {
-    pub fn new() -> Self {
-        EmbeddingClient(Client::new())
+    pub fn new(model: String, url: String, api_key: Option<String>) -> Self {
+        Self {
+            model,
+            url,
+            api_key,
+            client: Client::new(),
+        }
     }
-    pub async fn request(&self, text: &[String], vector: &mut [&mut [f32]]) -> Result<()> {
-        if vector.iter().any(|v| v.len() != VECTOR_DIM) {
-            bail!("expected {} dim embeddings", VECTOR_DIM);
+    pub async fn request(&self, text: &[String], vector: &mut [f32]) -> Result<()> {
+        if vector.len() != VECTOR_DIM * text.len() {
+            bail!(
+                "invalid vector length {}, expected {}",
+                vector.len(),
+                VECTOR_DIM * text.len()
+            );
         }
         let json = serde_json::json!({
-            "model": "unsloth/embeddinggemma-2-GGUF:BF16",
-            "input": text
+            "model": self.model,
+            "input": text,
         });
 
-        let response: Value = self
-            .0
-            .post("http://127.0.0.1:8888/v1/embeddings")
-            .json(&json)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let response: Value = if let Some(api_key) = &self.api_key {
+            self.client
+                .post(self.url.clone())
+                .bearer_auth(api_key.clone())
+                .json(&json)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            self.client
+                .post(self.url.clone())
+                .json(&json)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        };
 
         let Some(data) = response["data"].as_array() else {
             let body: String = response.to_string();
             bail!("missing embedding data, response: {body}");
         };
-        if data.len() != vector.len() {
-            bail!("expected {} embeddings, got {}", vector.len(), data.len());
+        if data.len() != text.len() {
+            bail!("expected {} embeddings, got {}", text.len(), data.len());
         }
 
-        let mut is_ok = vec![false; vector.len()];
+        let mut is_ok = vec![false; text.len()];
         for item in data {
             let index = item["index"].as_u64().context("missing index")? as usize;
             let embedding = item["embedding"].as_array().context("missing embedding")?;
-            let output = vector.get_mut(index).context("invalid embedding index")?;
-            if is_ok[index] || embedding.len() != output.len() {
+
+            if index >= text.len() {
+                bail!("invalid embedding index {index}");
+            }
+            if is_ok[index] || embedding.len() != VECTOR_DIM {
                 bail!("invalid embedding for index {index}");
             }
+
+            let start = index * VECTOR_DIM;
+            let output = &mut vector[start..start + VECTOR_DIM];
             for (src, dst) in embedding.iter().zip(output.iter_mut()) {
                 *dst = src.as_f64().context("invalid embedding value")? as f32;
             }
