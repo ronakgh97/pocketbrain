@@ -45,6 +45,7 @@ impl BattleReplayParser {
             pending: None,
         }
     }
+    #[allow(unused)]
     pub fn reset(&mut self) {
         let cap = self.records.capacity();
         *self = Self::new();

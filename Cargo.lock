@@ -1004,7 +1004,9 @@ name = "pocketbrain"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "arrow-ipc",
+ "arrow-schema",
  "bitcode",
  "rayon",
  "reqwest",
