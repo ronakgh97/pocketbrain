@@ -1,10 +1,6 @@
-use crate::replay::BattleReplayParser;
-use crate::state::BattleStateRecord;
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
 use reqwest::Client;
 use serde_json::Value;
-use std::path::PathBuf;
 
 pub struct EmbeddingClient(Client);
 pub const VECTOR_DIM: usize = 768;
@@ -57,19 +53,4 @@ impl EmbeddingClient {
         }
         Ok(())
     }
-}
-
-pub fn parse_logs(files: &[PathBuf]) -> Result<Vec<BattleStateRecord>> {
-    let parsed: Vec<Vec<BattleStateRecord>> = files
-        .par_iter()
-        .map(|path| -> Result<Vec<BattleStateRecord>> {
-            let text = std::fs::read_to_string(path)?;
-            let mut parser = BattleReplayParser::new();
-            for line in text.lines() {
-                parser.parse_line(line)?;
-            }
-            parser.finalize()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(parsed.into_par_iter().flatten().collect())
 }
