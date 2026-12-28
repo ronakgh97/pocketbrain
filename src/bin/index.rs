@@ -29,8 +29,8 @@ async fn main() -> Result<()> {
     }
     tokio::fs::create_dir_all(output_dir).await?;
 
-    const FILE_CHUNK_SIZE: usize = 4096;
-    const WRITE_BATCH_SIZE: usize = 512;
+    const FILE_CHUNK_SIZE: usize = 2048;
+    const EMBED_CHUNK_SIZE: usize = 512;
 
     let client = EmbeddingClient::new();
     let item_field = Arc::new(Field::new("item", DataType::Float32, false));
@@ -42,8 +42,8 @@ async fn main() -> Result<()> {
         ),
         Field::new("record", DataType::Binary, false),
     ]));
-    let mut texts = vec![String::new(); 4096];
     let mut codec = bitcode::Buffer::new();
+    let mut texts = vec![String::new(); EMBED_CHUNK_SIZE];
 
     let total_chunks = files.len().div_ceil(FILE_CHUNK_SIZE);
     for (i, chunk_files) in files.chunks(FILE_CHUNK_SIZE).enumerate() {
@@ -58,11 +58,11 @@ async fn main() -> Result<()> {
             .context("parse task failed")??;
 
         let tmp_path = out_path.with_extension("arrow.tmp");
-        let mut writer = FileWriter::try_new_buffered(File::create(&tmp_path)?, &schema)?;
         let total_records = records.len();
         let mut done_records = 0;
+        let mut writer = FileWriter::try_new_buffered(File::create(&tmp_path)?, &schema)?;
 
-        for batch in records.chunks(WRITE_BATCH_SIZE) {
+        for batch in records.chunks(EMBED_CHUNK_SIZE) {
             if texts.len() < batch.len() {
                 texts.resize_with(batch.len(), String::new);
             }
@@ -96,13 +96,13 @@ async fn main() -> Result<()> {
             done_records += batch.num_rows();
             let pct = done_records as f32 * 100.0 / total_records.max(1) as f32;
             eprint!(
-                "\rchunk {}/{} records {}/{} ({pct:.1}%)   ",
+                "\rfiles {}/{} records {}/{} ({pct:.1}%)",
                 i + 1,
                 total_chunks,
                 done_records,
                 total_records
             );
-            std::io::Write::flush(&mut std::io::stdout()).ok();
+            std::io::Write::flush(&mut std::io::stderr()).ok();
         }
 
         writer.finish()?;

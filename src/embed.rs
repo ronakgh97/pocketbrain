@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub struct EmbeddingClient(Client);
-pub const VECTOR_DIM: usize = 1024;
+pub const VECTOR_DIM: usize = 768;
 impl EmbeddingClient {
     pub fn new() -> Self {
         EmbeddingClient(Client::new())
@@ -17,7 +17,7 @@ impl EmbeddingClient {
             bail!("expected {} dim embeddings", VECTOR_DIM);
         }
         let json = serde_json::json!({
-            "model": "text-embedding-qwen3-embedding-0.6b",
+            "model": "unsloth/embeddinggemma-2-GGUF:BF16",
             "input": text
         });
 
