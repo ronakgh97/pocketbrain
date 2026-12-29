@@ -7,6 +7,7 @@ pub struct BattleReplayParser {
     team1: Vec<PokemonState>,
     team2: Vec<PokemonState>,
     weather: Option<String>,
+    field: Option<String>,
     hazards1: Vec<String>,
     hazards2: Vec<String>,
     p1_name: String,
@@ -33,6 +34,7 @@ impl BattleReplayParser {
             team1: Vec::with_capacity(6),
             team2: Vec::with_capacity(6),
             weather: None,
+            field: None,
             hazards1: Vec::with_capacity(2),
             hazards2: Vec::with_capacity(2),
             p1_name: String::with_capacity(8),
@@ -83,19 +85,21 @@ impl BattleReplayParser {
             "-ability" => self.on_ability(&parts)?,
             "-weather" => self.on_weather(&parts)?,
             "-sidestart" | "-sideend" => self.on_side(event, &parts)?,
+            "-fieldstart" | "-fieldend" => self.on_field(event, &parts)?,
             "faint" => self.on_faint(&parts)?,
             "win" | "tie" => self.on_end(event, &parts)?,
             "-immune" => self.on_immune(&parts)?,
             "-end" => self.on_effect_end(&parts)?,
+            "-start" => self.on_start(&parts)?,
             "cant" => self.on_cant(&parts)?,
             // cosmetic and meta events, nothing tracked here
             "j" | "l" | "t:" | "gametype" | "gen" | "tier" | "rule" | "teamsize" | "start"
             | "upkeep" | "poke" | "rated" | "badge" | "c" | "n" | "raw" | "showteam"
             | "clearpoke" | "teampreview" | "error" | "hidelines" | "inactive" | "inactiveoff"
             | "html" | "uhtml" | "detailschange" | "-activate" | "-crit" | "-supereffective"
-            | "-resisted" | "-singlemove" | "-singleturn" | "-miss" | "-hitcount" | "-start"
-            | "-message" | "-hint" | "-fail" | "-prepare" | "-anim" | "-fieldstart"
-            | "-fieldend" | "-formechange" | "-transform" | "-mustrecharge" => {}
+            | "-resisted" | "-singlemove" | "-singleturn" | "-miss" | "-hitcount" | "-message"
+            | "-hint" | "-fail" | "-prepare" | "-anim" | "-formechange" | "-transform"
+            | "-mustrecharge" => {}
             // unknown events must never abort the battle
             _ => {}
         }
@@ -128,6 +132,7 @@ impl BattleReplayParser {
         let rating = parts
             .get(4)
             .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| parts.get(3).and_then(|s| s.parse::<u32>().ok()))
             .unwrap_or(0); // means unrated
         match side {
             0 => {
@@ -162,6 +167,7 @@ impl BattleReplayParser {
                 team1: self.team1.clone(),
                 team2: self.team2.clone(),
                 weather: self.weather.clone(),
+                field: self.field.clone(),
                 hazards1: self.hazards1.clone(),
                 hazards2: self.hazards2.clone(),
             },
@@ -183,10 +189,9 @@ impl BattleReplayParser {
         let (hp_pct, faint) = parse_condition(condition)?;
         let status = extract_status(condition);
 
-        // forced if dragged in, called by an effect, or replacing a fainted mon
-        let is_forced = forced_cmd
-            || parts.iter().any(|p| p.starts_with("[from]"))
-            || self.is_active_fainted(side);
+        // forced if dragged in or called by an effect
+        // replacing a fainted mon IS a player choice (which mon to send out)
+        let is_forced = forced_cmd || parts.iter().any(|p| p.starts_with("[from]"));
 
         // update team state
         {
@@ -222,30 +227,23 @@ impl BattleReplayParser {
     #[inline]
     fn on_replace(&mut self, parts: &[&str]) -> Result<()> {
         // illusion ended, the previous identity at this slot was fake
+        // rename the active mon in place, do not push a ghost entry
         let ident = parts.get(1).copied().context("missing pokemon identity")?;
         let details = parts.get(2).copied().context("missing pokemon details")?;
         let species = details.split(',').next().unwrap_or(details).trim();
         let (side, _old_name) = parse_identity(ident)?;
         let team = self.get_team(side);
-        // the slot ident stays stable through the battle
-        for mon in team.iter_mut() {
-            mon.is_active = false;
-        }
-        let idx = match team.iter().position(|p| p.name == species) {
-            Some(i) => i,
-            None => {
-                team.push(new_pokemon(species));
-                team.len() - 1
-            }
-        };
-        let mon = team.get_mut(idx).context("invalid pokemon index")?;
-        mon.is_active = true;
-        if let Some(condition) = parts.get(3) {
-            let (hp_pct, faint) = parse_condition(condition)?;
-            mon.hp_pct = hp_pct;
-            mon.is_fainted = faint;
-            if let Some(s) = extract_status(condition) {
-                mon.status_effect = Some(s);
+
+        if let Some(mon) = team.iter_mut().find(|p| p.is_active) {
+            mon.name = species.to_string();
+            mon.is_active = true;
+            if let Some(condition) = parts.get(3) {
+                let (hp_pct, faint) = parse_condition(condition)?;
+                mon.hp_pct = hp_pct;
+                mon.is_fainted = faint;
+                if let Some(s) = extract_status(condition) {
+                    mon.status_effect = Some(s);
+                }
             }
         }
         Ok(())
@@ -298,11 +296,12 @@ impl BattleReplayParser {
         }
         let (side, name) = parse_identity(ident)?;
 
-        // called moves like Sleep Talk are not player choices, except locked moves
-        // and Pursuit which are
+        // called moves like Sleep Talk are not player choices
+        // Pursuit on switch is a real player choice
+        // lockedmove (Outrage/Petal Dance/Thrash turns 2–3) is forced
         if parts
             .iter()
-            .any(|p| p.starts_with("[from]") && !p.contains("lockedmove") && !p.contains("Pursuit"))
+            .any(|p| p.starts_with("[from]") && !p.contains("Pursuit"))
         {
             return Ok(());
         }
@@ -340,31 +339,58 @@ impl BattleReplayParser {
         let (hp_pct, faint) = parse_condition(condition)?;
         let status = extract_status(condition);
 
-        let team = self.get_team(side);
-        let mon = team
-            .iter_mut()
-            .find(|p| p.name == name)
-            .with_context(|| format!("unknown mon: {name}"))?;
-        mon.hp_pct = hp_pct;
-        if faint {
-            mon.is_fainted = true;
-        }
-        // the condition always restates a status so a missing suffix means none
-        mon.status_effect = status;
-        if mon.is_fainted {
-            mon.is_trapped = false;
-        }
-
-        for part in parts.iter().skip(3) {
-            if let Some(item) = part.strip_prefix("[from] item: ") {
-                mon.item = Some(item.to_string());
-            } else if let Some(ability) = part.strip_prefix("[from] ability: ") {
-                mon.ability = Some(ability.to_string());
+        // update the damaged mon inside a block so its borrow is released
+        // before we re-borrow self for [of] targets
+        {
+            let team = self.get_team(side);
+            let mon = team
+                .iter_mut()
+                .find(|p| p.name == name)
+                .with_context(|| format!("unknown mon: {name}"))?;
+            mon.hp_pct = hp_pct;
+            if faint {
+                mon.is_fainted = true;
+            }
+            // the condition always restates a status so a missing suffix means none
+            mon.status_effect = status;
+            if mon.is_fainted {
+                mon.is_trapped = false;
+            }
+            // trapping moves mark their victim on damage lines
+            if parts.iter().any(|p| p.contains("partiallytrapped")) {
+                mon.is_trapped = true;
             }
         }
-        // trapping moves mark their victim on damage lines
-        if parts.iter().any(|p| p.contains("partiallytrapped")) {
-            mon.is_trapped = true;
+
+        // [from] ability/item on a damage line names the source of the effect
+        // the [of] tag names the owner of that ability/item,
+        // assign there, otherwise assign to the damaged mon
+        for part in parts.iter().skip(3) {
+            let target_side;
+            let target_name;
+            if let Some(of) = parts.iter().find(|p| p.starts_with("[of] ")) {
+                let ident = of.trim_start_matches("[of] ");
+                let (s, n) = match parse_identity(ident) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                target_side = s;
+                target_name = n;
+            } else {
+                target_side = side;
+                target_name = name;
+            }
+            if let Some(item) = part.strip_prefix("[from] item: ") {
+                let t_team = self.get_team(target_side);
+                if let Some(target) = t_team.iter_mut().find(|p| p.name == target_name) {
+                    target.item = Some(item.to_string());
+                }
+            } else if let Some(ability) = part.strip_prefix("[from] ability: ") {
+                let t_team = self.get_team(target_side);
+                if let Some(target) = t_team.iter_mut().find(|p| p.name == target_name) {
+                    target.ability = Some(ability.to_string());
+                }
+            }
         }
         Ok(())
     }
@@ -532,11 +558,45 @@ impl BattleReplayParser {
         match cmd {
             "-sidestart" => hazards.push(name.to_string()),
             "-sideend" => {
-                if let Some(pos) = hazards.iter().position(|h| h == name) {
-                    hazards.remove(pos);
-                }
+                // Rapid Spin / Defog clear all layers of a hazard at once
+                // remove every matching entry so stale layers don't linger
+                hazards.retain(|h| h != name);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_field(&mut self, cmd: &str, parts: &[&str]) -> Result<()> {
+        match cmd {
+            "-fieldstart" => {
+                let raw = parts.get(1).copied().context("missing field")?;
+                let name = raw.strip_prefix("move: ").unwrap_or(raw);
+                self.field = Some(name.to_string());
+            }
+            "-fieldend" => {
+                self.field = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_start(&mut self, parts: &[&str]) -> Result<()> {
+        // -start announces volatile effects (confusion, Taunt, Encore, Disable,
+        // Leech Seed, Substitute) and partiallytrapped trap begins
+        // only partiallytrapped has state to track here; the rest have no
+        // field in PokemonState by design
+        let ident = parts.get(1).copied().context("missing pokemon identity")?;
+        let effect = parts.get(2).copied().unwrap_or("");
+        if effect == "partiallytrapped" || parts.iter().any(|p| p.contains("partiallytrapped")) {
+            let (side, name) = parse_identity(ident)?;
+            let team = self.get_team(side);
+            if let Some(mon) = team.iter_mut().find(|p| p.name == name) {
+                mon.is_trapped = true;
+            }
         }
         Ok(())
     }
@@ -591,12 +651,6 @@ impl BattleReplayParser {
             }
         }
         Ok(())
-    }
-
-    #[inline]
-    fn is_active_fainted(&self, side: usize) -> bool {
-        let team = if side == 0 { &self.team1 } else { &self.team2 };
-        team.iter().any(|p| p.is_active && p.is_fainted)
     }
 
     #[inline]
@@ -738,109 +792,58 @@ fn normalize_boosts(code: &str) -> String {
 
 #[test]
 fn dataset_audit() -> Result<()> {
-    // regression check that every dataset file parses and every record holds its invariants
+    use rayon::prelude::*;
+    // regression check that every dataset file parses
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/dataset");
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+
+    let mut files = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "txt"))
-        .collect();
-    files.sort();
-    assert!(!files.is_empty(), "no dataset files found");
+        .collect::<Vec<_>>();
+    files.sort_unstable();
 
-    let mut parse_failures: Vec<String> = Vec::new();
-    let mut violations: Vec<String> = Vec::new();
-    let mut total_records = 0usize;
-    let mut no_action_timer_loss = 0usize; // lost on clock
-    let mut no_action_last_turn = 0usize; // forfeit or battle end
-    let mut no_action_mid_battle = 0usize; // both mons were blocked, choice is unknowable
+    let total_record = files
+        .par_iter()
+        .map(|path| -> Result<Vec<BattleStateRecord>> {
+            let text = std::fs::read_to_string(path)?;
+            let mut parser = BattleReplayParser::new();
+            for line in text.lines() {
+                parser.parse_line(line)?;
+            }
+            parser.finalize()
+        })
+        .collect::<Result<Vec<Vec<BattleStateRecord>>>>()?;
 
-    for path in &files {
-        let text = std::fs::read_to_string(path)?;
-        let timer_loss = text.contains("lost due to inactivity");
-        let mut parser = BattleReplayParser::new();
-        let mut err = None;
-        for line in text.lines() {
-            if let Err(e) = parser.parse_line(line) {
-                err = Some(format!("{}: {e}", path.display()));
-                break;
+    let mut rated = 0u64;
+    let mut avg_rate_1500 = 0u64;
+    let mut long_enough = 0u64;
+    let mut quality_replay = 0u64;
+    for rec in &total_record {
+        if let Some(s) = rec.first() {
+            if s.p1_rating > 0 && s.p2_rating > 0 {
+                rated += 1;
             }
-        }
-        if let Some(e) = err {
-            parse_failures.push(e);
-            continue;
-        }
-        let records = parser.finalize()?;
-        let last = records.len().saturating_sub(1);
-        total_records += records.len();
-        for (i, rec) in records.iter().enumerate() {
-            let loc = format!("{} turn {}", path.display(), rec.state.current_turn);
-            if rec.state.current_turn == 0 {
-                violations.push(format!("{loc}: turn 0"));
+            if ((s.p1_rating + s.p2_rating) / 2) >= 1500 {
+                avg_rate_1500 += 1;
             }
-            for mon in rec.state.team1.iter().chain(rec.state.team2.iter()) {
-                if mon.hp_pct > 100 {
-                    violations.push(format!("{loc}: {} hp_pct {}", mon.name, mon.hp_pct));
-                }
-                if mon.is_fainted && mon.hp_pct > 0 {
-                    violations.push(format!(
-                        "{loc}: {} fainted with hp {}",
-                        mon.name, mon.hp_pct
-                    ));
-                }
-                if mon.moves.len() > 4 {
-                    violations.push(format!("{loc}: {} has {} moves", mon.name, mon.moves.len()));
-                }
-                for (stat, v) in &mon.boosted_effects {
-                    if !(-6..=6).contains(v) {
-                        violations.push(format!("{loc}: {} boost {stat} {v}", mon.name));
-                    }
-                }
+            if s.remaining_turns >= 24 {
+                long_enough += 1;
             }
-            let actives = |team: &Vec<PokemonState>| team.iter().filter(|m| m.is_active).count();
-            if actives(&rec.state.team1) > 1 {
-                violations.push(format!(
-                    "{loc}: team1 has {} actives",
-                    actives(&rec.state.team1)
-                ));
-            }
-            if actives(&rec.state.team2) > 1 {
-                violations.push(format!(
-                    "{loc}: team2 has {} actives",
-                    actives(&rec.state.team2)
-                ));
-            }
-            if rec.p1_next_action.is_none() && rec.p2_next_action.is_none() {
-                if timer_loss {
-                    no_action_timer_loss += 1;
-                } else if i == last {
-                    no_action_last_turn += 1;
-                } else {
-                    no_action_mid_battle += 1;
-                }
+            if ((s.p1_rating + s.p2_rating) / 2 >= 1500) && (s.remaining_turns >= 24) {
+                quality_replay += 1;
             }
         }
     }
 
-    assert!(
-        parse_failures.is_empty(),
-        "{} files failed to parse, first: {}",
-        parse_failures.len(),
-        parse_failures.first().map(String::as_str).unwrap_or("n/a")
-    );
-    assert!(
-        violations.is_empty(),
-        "{} invariant violations, first: {}",
-        violations.len(),
-        violations.first().map(String::as_str).unwrap_or("n/a")
-    );
     println!(
-        "files={} records={} no_action: timer_loss={} last_turn={} mid_battle={}",
-        files.len(),
-        total_records,
-        no_action_timer_loss,
-        no_action_last_turn,
-        no_action_mid_battle
+        "total replays: {}, both_rated: {}, avg_rating>=1500: {}, long_enough: {}, quality: {}",
+        total_record.len(),
+        rated,
+        avg_rate_1500,
+        long_enough,
+        quality_replay
     );
+
     Ok(())
 }

@@ -12,9 +12,28 @@ BASE_URL = "https://replay.pokemonshowdown.com"
 FORMAT = "gen5randombattle"
 OUTPUT_DIR = Path("dataset")
 
-REQUEST_DELAY = 0.334
+REQUEST_DELAY = 0.0
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+CURSOR_FILE = OUTPUT_DIR / ".download_cursor"
+
+
+def load_cursor():
+    if not CURSOR_FILE.exists():
+        return None
+    try:
+        return CURSOR_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def save_cursor(value):
+    try:
+        CURSOR_FILE.write_text(str(value), encoding="utf-8")
+    except OSError:
+        pass
+
 
 session = requests.Session()
 
@@ -42,13 +61,7 @@ def get_json(url, params=None):
 
 
 def is_file_valid(path):
-    if not path.exists():
-        return False
-    if path.stat().st_size == 0:
-        return False
-    with path.open("rb") as f:
-        head = f.read(64)
-    return b"|player|" in head or b"|j|" in head or b"|gen|" in head
+    return path.exists() and path.stat().st_size > 0
 
 
 def download_logs(replay_id):
@@ -90,7 +103,12 @@ def download_logs(replay_id):
 
 
 def download():
-    before = None
+    before = load_cursor()
+
+    if before is not None:
+        print(f"Resuming from cursor: {before}")
+    else:
+        print("No cursor found. Starting from page 1.")
 
     downloaded = 0
     skipped = 0
@@ -162,6 +180,7 @@ def download():
                 break
 
             before = next_before
+            save_cursor(before)
 
             time.sleep(REQUEST_DELAY)
 

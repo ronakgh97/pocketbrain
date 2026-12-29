@@ -7,6 +7,7 @@ pub struct BattleStateQuery {
     pub team1: Vec<PokemonState>, // may not be full team, only revealed mons
     pub team2: Vec<PokemonState>,
     pub weather: Option<String>, // sunny day, rain, sandstorm, hail, etc
+    pub field: Option<String>,   // trick room, gravity, magic room, wonder room, etc
     pub hazards1: Vec<String>,   // spikes, stealth rock, toxic spikes, sticky web, etc
     pub hazards2: Vec<String>,
 }
