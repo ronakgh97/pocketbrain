@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
         .collect::<Vec<BattleStateRecord>>();
 
     // setup embedding client and arrow writer
-    const FILE_CHUNK_SIZE: usize = 8192; // record size per arrow file
+    const FILE_CHUNK_SIZE: usize = 16384 * 4; // record size per arrow file
     const EMBED_CHUNK_SIZE: usize = 512; // record size per embedding and writing
 
     let client = EmbeddingClient::new(
@@ -72,9 +72,6 @@ async fn main() -> Result<()> {
     let mut codec = bitcode::Buffer::new();
     let mut texts = Vec::with_capacity(EMBED_CHUNK_SIZE);
 
-    let mut done = 0usize;
-    let total = total_record.len();
-
     // iter over all records, chunk them into arrow files
     for (i, record_chunk) in total_record.chunks(FILE_CHUNK_SIZE).enumerate() {
         let out_path = output_dir.join(format!("chunk-{i:06}.arrow"));
@@ -85,6 +82,8 @@ async fn main() -> Result<()> {
 
         let file = File::create(&tmp_path)?;
         let mut writer = FileWriter::try_new_buffered(file, &schema)?;
+
+        let mut done_records = 0;
 
         // iter over the chunk, embed them in batches, and write to arrow
         for batch in record_chunk.chunks(EMBED_CHUNK_SIZE) {
@@ -119,8 +118,15 @@ async fn main() -> Result<()> {
             writer.write(&arrow_batch)?;
             texts.clear();
 
-            done += batch.len();
-            print!("\rprocessing {done}/{total} records");
+            done_records += batch.len();
+            print!(
+                "\rfile {}/{} | {}/{} records ({:.2}%)",
+                i + 1,
+                total_record.len().div_ceil(FILE_CHUNK_SIZE),
+                done_records,
+                record_chunk.len(),
+                done_records as f64 / record_chunk.len() as f64 * 100.0
+            );
             std::io::stdout().flush()?;
         }
 

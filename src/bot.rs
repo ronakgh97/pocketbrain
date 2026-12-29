@@ -1,6 +1,14 @@
-use anyhow::{Result, bail};
+use crate::embed::EmbeddingClient;
+use crate::state::{BattleAction, BattleStateQuery};
+use anyhow::{anyhow, bail, Context, Result};
+use arrow_array::{BinaryArray, FixedSizeListArray, Float32Array, RecordBatch};
+use arrow_ipc::reader::FileReader;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use memmap2::Mmap;
+use std::fs::File;
+use std::io::Cursor;
+use std::path::PathBuf;
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
@@ -180,5 +188,81 @@ fn is_gen5random_format(format: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+pub struct QueryEngine {
+    embeddings: Vec<Mmap>,
+    embedding_client: EmbeddingClient,
+}
+
+impl QueryEngine {
+    pub fn new(embedding_dir: String, embedding_client: EmbeddingClient) -> Result<Self> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(embedding_dir)?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "arrow"))
+            .collect();
+
+        paths.sort_unstable();
+        if paths.is_empty() {
+            bail!("no Arrow files found");
+        }
+
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file = File::open(&path)?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            files.push(mmap);
+        }
+        Ok(Self {
+            embeddings: files,
+            embedding_client,
+        })
+    }
+
+    fn read_chunk(&self, index: usize) -> Result<Vec<RecordBatch>> {
+        let mmap = self
+            .embeddings
+            .get(index)
+            .ok_or_else(|| anyhow!("invalid chunk index"))?;
+
+        let reader = FileReader::try_new(Cursor::new(&mmap[..]), None)?;
+
+        reader
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.into())
+    }
+
+    fn embedding(batch: &RecordBatch) -> Result<&Float32Array> {
+        let list = batch
+            .column_by_name("embedding")
+            .context("missing embedding column")?
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .context("invalid embedding column")?;
+
+        list.values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .context("invalid embedding values")
+    }
+
+    fn records(batch: &RecordBatch) -> Result<&BinaryArray> {
+        batch
+            .column_by_name("record")
+            .context("missing record column")?
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .context("invalid record column")
+    }
+
+    pub async fn query(
+        &self,
+        query: BattleStateQuery,
+        legal_actions: Vec<BattleAction>,
+        top_k: usize,
+    ) -> Result<Vec<BattleAction>> {
+        todo!()
     }
 }
