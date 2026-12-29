@@ -1,6 +1,4 @@
 /.idea
 /target
 /dataset
-/embedding
 .env
-dataset_downloader.py
