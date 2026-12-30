@@ -1,8 +1,9 @@
 use crate::replay::BattleReplayParser;
-use crate::state::{BattleAction, BattleStateQuery, BattleStateRecord};
+use crate::state::BattleAction;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
@@ -13,30 +14,33 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<Ws, Message>;
 type WsSource = SplitStream<Ws>;
 
+const SERVER: &str = "ws://127.0.0.1:8000/showdown/websocket";
+
+type Row = (String, String, BattleAction, bool); // my_species, foe_species, action, my_side_won
+
 pub struct BattleBot {
     username: String,
     read: WsSource,
     write: WsSink,
     parser: BattleReplayParser,
+    rows: Vec<Row>,
 }
-const SERVER: &str = "ws://127.0.0.1:8000/showdown/websocket";
 
 impl BattleBot {
-    pub async fn connect(username: String) -> Result<Self> {
+    pub async fn connect_with_rows(username: String, rows: Vec<Row>) -> Result<Self> {
         let (ws, _) = connect_async(SERVER).await?;
-        let (write, read) = ws.split();
+        let (mut write, read) = ws.split();
 
-        println!("[{}] connecting to {SERVER}...", username);
-        let mut player = BattleBot {
+        println!("[{}] connected to {SERVER}", username);
+        // guest login: without this the server never names us and we stay offline
+        write.send(Message::text(format!("|/trn {username}"))).await?;
+        Ok(BattleBot {
             username,
             read,
             write,
             parser: BattleReplayParser::new(),
-        };
-        player
-            .send_raw(&format!("|/trn {}", player.username))
-            .await?;
-        Ok(player)
+            rows,
+        })
     }
 
     #[allow(unused)]
@@ -44,14 +48,17 @@ impl BattleBot {
         self.send_raw(&format!("|/challenge {target}, {format}"))
             .await
     }
+
     #[inline]
     async fn accept_challenge(&mut self, challenger: &str) -> Result<()> {
         self.send_raw(&format!("|/accept {challenger}")).await
     }
+
     #[inline]
     async fn decline_challenge(&mut self, challenger: &str) -> Result<()> {
         self.send_raw(&format!("|/reject {challenger}")).await
     }
+
     #[inline]
     async fn choose(&mut self, room: &str, choice: &str, rqid: Option<u32>) -> Result<()> {
         match rqid {
@@ -62,6 +69,7 @@ impl BattleBot {
             None => self.send_raw(&format!("{room}|/choose {choice}")).await,
         }
     }
+
     #[inline]
     async fn next_message(&mut self) -> Result<String> {
         loop {
@@ -75,10 +83,10 @@ impl BattleBot {
     }
 
     pub async fn run(&mut self) -> Result<()> {
-        let mut current_room = None;
-        let mut in_session = false;
+        let mut current_room: Option<String> = None;
         let mut logged_in = false;
         let mut pending_challenger: Option<String> = None;
+
         loop {
             let msg = self.next_message().await?;
             let (room, body) = match msg.strip_prefix('>') {
@@ -142,7 +150,6 @@ impl BattleBot {
                                         .as_deref()
                                         .is_some_and(|p| p.eq_ignore_ascii_case(&challenger))
                                 {
-                                    in_session = false;
                                     pending_challenger = None;
                                 }
                                 continue;
@@ -152,9 +159,7 @@ impl BattleBot {
                                 continue;
                             }
 
-                            if !in_session && is_gen5random_format(&format) {
-                                in_session = true;
-                                pending_challenger = Some(challenger.clone());
+                            if is_gen5random_format(&format) {
                                 println!(
                                     "[{}] accepting challenge from {challenger} ({format})",
                                     self.username
@@ -172,18 +177,14 @@ impl BattleBot {
                     "joined" => {
                         if data.starts_with("battle-") {
                             println!("[{}] joined battle room {data}", self.username);
-                            in_session = true;
-                            pending_challenger = None;
-                            current_room = Some(data.to_string());
                             self.parser.reset();
+                            current_room = Some(data.to_string());
                         }
                     }
                     "request" => {
                         if room.starts_with("battle-") {
                             pending_challenger = None;
-                        }
-                        if current_room.is_none() && room.starts_with("battle-") {
-                            in_session = true;
+                            self.parser.reset();
                             current_room = Some(room.to_string());
                         }
                         if let Some(r) = &current_room
@@ -196,13 +197,8 @@ impl BattleBot {
                     "error" => {
                         eprintln!("[{}] server error: {}", self.username, data);
                     }
-                    "win" | "tie" | "lose" | "deinit" => {
-                        if room.starts_with("battle-")
-                            && (current_room.as_deref() == Some(room)
-                                || in_session
-                                || pending_challenger.is_some())
-                        {
-                            in_session = false;
+                    "win" | "tie" | "deinit" => {
+                        if current_room.as_deref() == Some(room) {
                             pending_challenger = None;
                             current_room = None;
                             self.parser.reset();
@@ -219,7 +215,7 @@ impl BattleBot {
     }
 
     async fn handle_request(&mut self, room: &str, data: &str) -> Result<()> {
-        let request: serde_json::Value = match serde_json::from_str(data) {
+        let request: Value = match serde_json::from_str(data) {
             Ok(request) => request,
             Err(e) => {
                 eprintln!("[{}] invalid request json: {e}", self.username);
@@ -228,49 +224,44 @@ impl BattleBot {
         };
         let rqid = request
             .get("rqid")
-            .and_then(serde_json::Value::as_u64)
+            .and_then(Value::as_u64)
             .map(|v| v as u32);
 
-        if request.get("wait").and_then(serde_json::Value::as_bool) == Some(true) {
+        if request.get("wait").and_then(Value::as_bool) == Some(true) {
             return Ok(());
         }
 
         let side = request.get("side").context("request missing side")?;
-        let side_idx = if side.get("id").and_then(serde_json::Value::as_str) == Some("p2") {
+        let side_idx = if side.get("id").and_then(Value::as_str) == Some("p2") {
             1usize
         } else {
             0usize
         };
-
         let pokemon = side
             .get("pokemon")
-            .and_then(serde_json::Value::as_array)
+            .and_then(Value::as_array)
             .context("request missing pokemon")?;
 
         let switch_targets: Vec<BattleAction> = pokemon
             .iter()
-            .filter(|p| {
-                p.get("active").and_then(serde_json::Value::as_bool) != Some(true) && is_alive(p)
-            })
+            .filter(|p| p.get("active").and_then(Value::as_bool) != Some(true) && is_alive(p))
             .filter_map(|p| {
                 p.get("ident")
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(Value::as_str)
                     .map(|ident| BattleAction::Switch(species_name(ident).to_string()))
             })
             .collect();
 
-        let opponent_status = self.parser.as_ref().and_then(|parser| {
-            let query = parser.current_query();
-            let opponent_team = if side_idx == 0 {
-                &query.team2
-            } else {
-                &query.team1
-            };
-            opponent_team
-                .iter()
-                .find(|m| m.is_active)
-                .and_then(|m| m.status_effect.clone())
-        });
+        let query = self.parser.current_state();
+        let opponent_team = if side_idx == 0 {
+            &query.team2
+        } else {
+            &query.team1
+        };
+        let opponent_status = opponent_team
+            .iter()
+            .find(|m| m.is_active)
+            .and_then(|m| m.status_effect.clone());
 
         let mut legal_actions: Vec<BattleAction> = Vec::new();
         let mut active_moves: Vec<(usize, String)> = Vec::new();
@@ -279,15 +270,15 @@ impl BattleBot {
             legal_actions.extend(switch_targets.iter().cloned());
         } else if let Some(active) = request
             .get("active")
-            .and_then(serde_json::Value::as_array)
+            .and_then(Value::as_array)
             .and_then(|a| a.first())
         {
-            if let Some(moves) = active.get("moves").and_then(serde_json::Value::as_array) {
+            if let Some(moves) = active.get("moves").and_then(Value::as_array) {
                 for (idx, m) in moves.iter().enumerate() {
-                    if m.get("disabled").and_then(serde_json::Value::as_bool) == Some(true) {
+                    if m.get("disabled").and_then(Value::as_bool) == Some(true) {
                         continue;
                     }
-                    if let Some(name) = m.get("move").and_then(serde_json::Value::as_str) {
+                    if let Some(name) = m.get("move").and_then(Value::as_str) {
                         if status_move_blocked(name, opponent_status.as_deref()) {
                             continue;
                         }
@@ -296,7 +287,7 @@ impl BattleBot {
                     }
                 }
             }
-            if active.get("trapped").and_then(serde_json::Value::as_bool) != Some(true) {
+            if active.get("trapped").and_then(Value::as_bool) != Some(true) {
                 legal_actions.extend(switch_targets.iter().cloned());
             }
         } else {
@@ -307,33 +298,44 @@ impl BattleBot {
             return self.choose(room, "default", rqid).await;
         }
 
-        let ranked = if let Some(parser) = self.parser.as_ref() {
-            match self
-                .engine
-                .query(parser.current_query(), legal_actions.clone(), side_idx, 50)
-                .await
-            {
-                Ok(ranked) => ranked,
-                Err(e) => {
-                    eprintln!("[{}] query failed, using fallback: {e:?}", self.username);
-                    Vec::new()
-                }
-            }
+        // ---- dataset scan: what did winners do in this same matchup? ----
+        let query = self.parser.current_state();
+        let my_team = if side_idx == 0 {
+            &query.team1
         } else {
-            Vec::new()
+            &query.team2
+        };
+        let foe_team = if side_idx == 0 {
+            &query.team2
+        } else {
+            &query.team1
+        };
+        let my_species = match my_team.iter().find(|m| m.is_active) {
+            Some(m) => &m.name,
+            None => return self.choose(room, "default", rqid).await,
+        };
+        let foe_species = match foe_team.iter().find(|m| m.is_active) {
+            Some(m) => &m.name,
+            None => return self.choose(room, "default", rqid).await,
         };
 
-        if ranked.is_empty() {
-            eprintln!(
-                "[{}] query returned no legal votes, using fallback",
-                self.username
-            );
+        let mut best_action: Option<BattleAction> = None;
+        let mut best_count: u32 = 0;
+
+        for action in &legal_actions {
+            let mut count = 0u32;
+            for (mine, theirs, a, won) in &self.rows {
+                if mine == my_species && theirs == foe_species && *won && a == action {
+                    count += 1;
+                }
+            }
+            if count > best_count {
+                best_count = count;
+                best_action = Some(action.clone());
+            }
         }
 
-        let chosen = ranked
-            .into_iter()
-            .next()
-            .or_else(|| legal_actions.first().cloned());
+        let chosen = best_action.or_else(|| legal_actions.first().cloned());
         let Some(chosen) = chosen else {
             return Ok(());
         };
@@ -341,14 +343,13 @@ impl BattleBot {
         let choice = match &chosen {
             BattleAction::Move(name) => active_moves
                 .iter()
-                .find(|(_, m)| m == name)
-                .map(|(slot, _)| format!("move {slot}"))
+                .find_map(|(slot, m)| (m == name).then_some(format!("move {slot}")))
                 .unwrap_or_else(|| "default".to_string()),
             BattleAction::Switch(name) => pokemon
                 .iter()
                 .position(|p| {
                     p.get("ident")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(Value::as_str)
                         .is_some_and(|ident| species_name(ident) == name)
                 })
                 .map(|i| format!("switch {}", i + 1))
@@ -377,19 +378,26 @@ fn species_name(ident: &str) -> &str {
         .unwrap_or(ident)
 }
 
-fn is_alive(pokemon: &serde_json::Value) -> bool {
+fn status_move_blocked(move_name: &str, status: Option<&str>) -> bool {
+    matches!(
+        (move_name, status),
+        (
+            "Toxic" | "Poisonpowder",
+            Some("Poisoned" | "Badly Poisoned")
+        ) | ("Will-O-Wisp", Some("Burned"))
+            | ("Thunder Wave" | "Stun Spore", Some("Paralyzed"))
+            | ("Spore" | "Sleep Powder" | "Yawn", Some("Asleep"))
+    )
+}
+
+fn is_alive(pokemon: &Value) -> bool {
     pokemon
         .get("condition")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .is_some_and(|condition| !condition.contains("fnt"))
 }
 
-#[inline]
 fn is_gen5random_format(format: &str) -> bool {
     let f = format.to_lowercase();
-    if f.contains("gen5") && f.contains("random") {
-        true
-    } else {
-        false
-    }
+    f.contains("gen5") && f.contains("random")
 }

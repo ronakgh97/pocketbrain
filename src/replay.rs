@@ -47,7 +47,17 @@ impl BattleReplayParser {
             pending: None,
         }
     }
-    #[allow(unused)]
+    pub fn current_state(&self) -> BattleStateQuery {
+        BattleStateQuery {
+            current_turn: self.current_turn,
+            team1: self.team1.clone(),
+            team2: self.team2.clone(),
+            weather: self.weather.clone(),
+            field: self.field.clone(),
+            hazards1: self.hazards1.clone(),
+            hazards2: self.hazards2.clone(),
+        }
+    }
     pub fn reset(&mut self) {
         let cap = self.records.capacity();
         *self = Self::new();
@@ -837,7 +847,7 @@ fn dataset_audit() -> Result<()> {
     }
 
     println!(
-        "total replays: {}, both_rated: {}, avg_rating>=1500: {}, long_enough: {}, quality: {}",
+        "total replays: {}, rated: {}, avg_rating>=1500: {}, long_enough: {}, quality: {}",
         total_record.len(),
         rated,
         avg_rate_1500,
