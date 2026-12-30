@@ -35,11 +35,12 @@ pub enum BattleAction {
 pub struct PokemonState {
     pub name: String,
     pub hp_pct: u32,
-    // pub types: String, // single or double type, e.g. "Water" or "Water/Ground"
+    pub level: u32, // e.g. 82; L## omitted in DETAILS means level 100
     pub item: Option<String>, // e.g. "Leftovers", "Choice Scarf" or None for not revealed or no item
     pub ability: Option<String>, // e.g. "Levitate", "Intimidate" or None for not revealed
     pub moves: Vec<String>, // e.g. "Thunderbolt", "Earthquake", "Ice Beam", "Protect", (4 at most, or less if not revealed)
     pub status_effect: Option<String>, // e.g. "paralyzed", "burned", "frozen", "asleep" or None (status effects are singles)
+    pub volatile_effects: Vec<String>, // e.g. "Substitute", "Leech Seed", "Taunt", "confusion", "Encore", "Protect", "mustrecharge", "prepare: Solar Beam"
     pub boosted_effects: Vec<(String, i8)>, // e.g. "attack +4", "defense -2", "special attack +3", "special defense -1", "speed +2" or empty
     pub is_active: bool,
     pub is_trapped: bool,
