@@ -96,11 +96,10 @@ impl BattleBot {
                 let line = line.strip_prefix('|').unwrap_or(line);
                 let (rtype, data) = line.split_once('|').unwrap_or((line, ""));
 
-                if room.starts_with("battle-") {
-                    if let Err(e) = self.parser.parse_line(line) {
+                if room.starts_with("battle-")
+                    && let Err(e) = self.parser.parse_line(line) {
                         eprintln!("[{}] live parse error: {e}", self.username);
                     }
-                }
 
                 match rtype {
                     "updateuser" => {
@@ -290,9 +289,7 @@ impl BattleBot {
                 }
                 legal.push(format!("move {slot}"));
             }
-            if !trapped && !maybe_trapped {
-                legal.extend(switches);
-            } else if maybe_trapped && legal.is_empty() {
+            if (!trapped && !maybe_trapped) || (maybe_trapped && legal.is_empty()) {
                 legal.extend(switches);
             }
         } else {
